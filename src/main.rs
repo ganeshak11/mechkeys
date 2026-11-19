@@ -123,13 +123,92 @@ pub struct AppState {
     pub is_muted: AtomicBool,
 }
 
-fn play_click(sample: &SoundSample, mixer: &Mixer) {
+/// The mixer of the currently open output stream. The audio engine swaps it
+/// out whenever it has to reopen the stream (e.g. the default output moved to
+/// Bluetooth earbuds), so readers always take the latest one per key press.
+type SharedMixer = Arc<RwLock<Option<Mixer>>>;
+
+fn play_click(sample: &SoundSample, mixer: &SharedMixer) {
+    let guard = mixer.read().unwrap();
+    let Some(mixer) = guard.as_ref() else {
+        return; // no output stream right now; drop the click
+    };
     let buffer = SamplesBuffer::new(
         sample.channels,
         sample.sample_rate,
         (*sample.samples).clone(),
     );
     mixer.add(buffer);
+}
+
+/// Owns the output stream for the life of the daemon.
+///
+/// cpal reports a broken stream through the error callback, and keeps calling
+/// it for as long as the dead stream exists (an ALSA PCM whose device vanished
+/// fails every poll). Previously that meant thousands of log lines a second,
+/// forever. Now the first error flags the stream as dead, this thread drops it
+/// and opens a fresh one on the current default device, with backoff while no
+/// device can be opened.
+fn start_audio_engine(mixer: SharedMixer) {
+    thread::spawn(move || {
+        let mut backoff = std::time::Duration::from_millis(500);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+        let mut first_open = true;
+
+        loop {
+            let failed = Arc::new(AtomicBool::new(false));
+            let cb_failed = failed.clone();
+            let error_callback = move |err: rodio::cpal::StreamError| {
+                // An underrun is a one-off glitch; ALSA recovers by itself and
+                // reopening would only cut off clicks that are playing.
+                if matches!(err, rodio::cpal::StreamError::BufferUnderrun) {
+                    return;
+                }
+                // Log once per stream; later calls are the same error repeating.
+                if !cb_failed.swap(true, Ordering::Relaxed) {
+                    eprintln!("🔇 Audio stream error ({err}); reopening output...");
+                }
+            };
+
+            let sink = DeviceSinkBuilder::from_default_device()
+                .and_then(|b| b.with_error_callback(error_callback).open_stream());
+
+            let mut sink = match sink {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("⚠️ Failed to open audio output: {e}; retrying in {backoff:?}");
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
+            };
+            sink.log_on_drop(false);
+            *mixer.write().unwrap() = Some(sink.mixer().clone());
+            if first_open {
+                println!("🔊 Audio output ready");
+                first_open = false;
+            } else {
+                println!("🔊 Audio output reopened");
+            }
+
+            // Watch the stream; a healthy one never sets the flag.
+            let opened_at = std::time::Instant::now();
+            while !failed.load(Ordering::Relaxed) {
+                thread::sleep(std::time::Duration::from_millis(250));
+            }
+
+            *mixer.write().unwrap() = None;
+            drop(sink);
+
+            // A stream that died right after opening means the device is still
+            // unusable: back off. One that ran a while gets a quick retry.
+            if opened_at.elapsed() > std::time::Duration::from_secs(10) {
+                backoff = std::time::Duration::from_millis(500);
+            }
+            thread::sleep(backoff);
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    });
 }
 
 fn find_keyboard_paths() -> Vec<PathBuf> {
@@ -145,7 +224,7 @@ fn find_keyboard_paths() -> Vec<PathBuf> {
     keyboards
 }
 
-fn start_keyboard_listener(path: PathBuf, state: Arc<RwLock<AppState>>, mixer: Mixer) {
+fn start_keyboard_listener(path: PathBuf, state: Arc<RwLock<AppState>>, mixer: SharedMixer) {
     thread::spawn(move || {
         let mut device = match Device::open(&path) {
             Ok(d) => d,
@@ -423,9 +502,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }));
 
     // Start Audio Engine
-    let sink_handle = DeviceSinkBuilder::open_default_sink()
-        .expect("Failed to initialize physical audio output device");
-    let mixer = sink_handle.mixer().clone();
+    let mixer: SharedMixer = Arc::new(RwLock::new(None));
+    start_audio_engine(mixer.clone());
 
     // Start IPC Socket
     start_ipc_server(state.clone());
