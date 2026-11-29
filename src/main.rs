@@ -1,3 +1,4 @@
+mod tui;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -357,76 +358,108 @@ fn send_ipc_cmd(cmd: &str) -> Result<String, Box<dyn std::error::Error>> {
     Ok(response)
 }
 
-fn open_kde_menu() {
-    // Try launching our custom sleek glassmorphic PyQt6 dropdown first
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ganeshak11".to_string());
-    let custom_gui_path = format!("{}/.local/bin/mechkeys-menu", home);
-
-    if std::path::Path::new(&custom_gui_path).exists() {
-        let status = std::process::Command::new(&custom_gui_path).status();
-        if status.map(|s| s.success()).unwrap_or(false) {
-            return;
-        }
+fn run_kwin_script(code: &str) -> bool {
+    let path = "/tmp/kwin_mechkeys_action.js";
+    if std::fs::write(path, code).is_err() {
+        return false;
     }
-
-    // Fallback to native kdialog if custom GUI is unavailable
-    let list_output = match send_ipc_cmd("LIST") {
-        Ok(res) => res,
-        Err(_) => {
-            eprintln!("Mechkeys daemon is not running! Start with `mechkeys daemon` first.");
-            return;
-        }
-    };
-
-    let mut profiles: Vec<&str> = list_output.lines().filter(|l| !l.is_empty()).collect();
-    profiles.sort();
-
-    let mut args = vec![
-        "--title".to_string(),
-        "⌨️ MechKeys Switcher".to_string(),
-        "--menu".to_string(),
-        "Select Mechanical Switch Profile:".to_string(),
-    ];
-
-    for p in &profiles {
-        let label = match *p {
-            "cherry_mx_brown_abs" => "🟤 Cherry MX Brown (Tactile Thock)",
-            "cherry_mx_red_abs" => "🔴 Cherry MX Red (Linear Muted)",
-            "kailh_box_white" => "⚪ Kailh Box White (Clicky Blue)",
-            "glorious_panda" => "🐼 Glorious Panda (Deep Thock)",
-            "unicomp_classic" => "📜 IBM Model M (Buckling Spring / Vintage)",
-            "nk_cream" => "🍦 NovelKeys Cream (Creamy Smooth)",
-            "tealios_v2" => "💎 Tealios V2 (Ultra Smooth)",
-            other => other,
-        };
-        args.push(p.to_string());
-        args.push(label.to_string());
-    }
-
-    args.push("off".to_string());
-    args.push("🔇 Turn OFF (Mute / Silent)".to_string());
-
-    let output = std::process::Command::new("kdialog")
-        .args(&args)
+    let load_out = std::process::Command::new("qdbus")
+        .args([
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting.loadScript",
+            path,
+            "mk_action",
+        ])
         .output();
 
-    if let Ok(out) = output {
-        let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !selected.is_empty() {
-            let res = send_ipc_cmd(&format!("SET {}", selected)).unwrap_or_default();
-            println!("{}", res.trim());
-            let _ = std::process::Command::new("notify-send")
+    if let Ok(out) = load_out {
+        if out.status.success() {
+            let _ = std::process::Command::new("qdbus")
+                .args(["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start"])
+                .output();
+            let _ = std::process::Command::new("qdbus")
                 .args([
-                    "⌨️ MechKeys",
-                    &format!("Switched to: {}", selected),
-                    "-t",
-                    "1500",
-                    "-a",
-                    "MechKeys",
+                    "org.kde.KWin",
+                    "/Scripting",
+                    "org.kde.kwin.Scripting.unloadScript",
+                    "mk_action",
                 ])
-                .spawn();
+                .output();
+            return true;
         }
     }
+    false
+}
+
+fn minimize_self() {
+    use std::io::Write;
+    print!("\x1b[2t");
+    let _ = std::io::stdout().flush();
+    let script = r#"
+var windows = workspace.windowList();
+for (var i = 0; i < windows.length; i++) {
+    var w = windows[i];
+    if (w.resourceClass === "mechkeys_tui" || w.caption.indexOf("MechKeys Switch Selector") !== -1) {
+        w.minimized = true;
+        break;
+    }
+}
+"#;
+    run_kwin_script(script);
+}
+
+fn open_kde_menu() {
+    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    if is_tty {
+        let _ = tui::run_tui();
+        return;
+    }
+
+    let toggle_script = r#"
+var found = false;
+var windows = workspace.windowList();
+for (var i = 0; i < windows.length; i++) {
+    var w = windows[i];
+    if (w.resourceClass === "mechkeys_tui" || w.caption.indexOf("MechKeys Switch Selector") !== -1) {
+        found = true;
+        if (w === workspace.activeWindow && !w.minimized) {
+            w.minimized = true;
+        } else {
+            w.minimized = false;
+            workspace.activeWindow = w;
+        }
+        break;
+    }
+}
+"#;
+
+    let check_proc = std::process::Command::new("pgrep")
+        .args(["-f", "mechkeys loop"])
+        .output();
+    let is_running = check_proc.map(|o| !o.stdout.is_empty()).unwrap_or(false);
+
+    if is_running {
+        run_kwin_script(toggle_script);
+        return;
+    }
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ganeshak11".to_string());
+    let bin = format!("{}/.local/bin/mechkeys", home);
+    let _ = std::process::Command::new("kitty")
+        .args([
+            "--class=mechkeys_tui",
+            "--title=MechKeys Switch Selector",
+            "-o", "remember_window_size=no",
+            "-o", "initial_window_width=86c",
+            "-o", "initial_window_height=16c",
+            "-o", "background_image=none",
+            "-o", "background=#07090e",
+            "-o", "window_padding_width=6",
+            "-o", "hide_window_decorations=yes",
+            "-e", &bin, "loop",
+        ])
+        .spawn();
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -434,6 +467,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let subcommand = args.get(1).map(|s| s.as_str()).unwrap_or("daemon");
 
     match subcommand {
+        "loop" => {
+            loop {
+                let _ = tui::run_tui();
+                minimize_self();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+        "tui" => {
+            let _ = tui::run_tui();
+            return Ok(());
+        }
         "menu" => {
             open_kde_menu();
             return Ok(());

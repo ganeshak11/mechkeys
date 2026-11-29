@@ -486,6 +486,7 @@ dependencies = [
  "crossbeam-channel",
  "evdev",
  "hound",
+ "libc",
  "rodio",
  "serde",
  "serde_json",
